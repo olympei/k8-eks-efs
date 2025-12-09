@@ -1,0 +1,198 @@
+stages:
+  - validate
+  - plan
+  - apply
+  - outputs
+
+variables:
+  TF_VERSION: "1.6.0"
+  AWS_DEFAULT_REGION: "us-gov-west-1"
+  TF_ROOT: "${CI_PROJECT_DIR}"
+  TF_STATE_NAME: "${CI_PROJECT_NAME}"
+
+image:
+  name: hashicorp/terraform:${TF_VERSION}
+  entrypoint: [""]
+
+cache:
+  key: "${TF_STATE_NAME}"
+  paths:
+    - ${TF_ROOT}/.terraform
+
+before_script:
+  - cd ${TF_ROOT}
+  - terraform --version
+  - terraform init -backend-config="bucket=${TF_STATE_BUCKET}" -backend-config="key=${TF_STATE_NAME}.tfstate" -backend-config="region=${AWS_DEFAULT_REGION}"
+
+# Validate Terraform
+validate:
+  stage: validate
+  script:
+    - terraform fmt -check
+    - terraform validate
+  only:
+    - merge_requests
+    - main
+    - develop
+
+# Plan for Dev
+plan:dev:
+  stage: plan
+  script:
+    - terraform plan -var-file=environments/dev.tfvars -out=dev.tfplan
+  artifacts:
+    paths:
+      - dev.tfplan
+    expire_in: 1 day
+  only:
+    - develop
+    - merge_requests
+
+# Plan for Staging
+plan:staging:
+  stage: plan
+  script:
+    - terraform plan -var-file=environments/staging.tfvars -out=staging.tfplan
+  artifacts:
+    paths:
+      - staging.tfplan
+    expire_in: 1 day
+  only:
+    - main
+
+# Plan for Production
+plan:production:
+  stage: plan
+  script:
+    - terraform plan -var-file=environments/production.tfvars -out=production.tfplan
+  artifacts:
+    paths:
+      - production.tfplan
+    expire_in: 7 days
+  only:
+    - tags
+
+# Apply Dev
+apply:dev:
+  stage: apply
+  script:
+    - terraform apply -auto-approve dev.tfplan
+  dependencies:
+    - plan:dev
+  environment:
+    name: dev
+  only:
+    - develop
+  when: manual
+
+# Apply Staging
+apply:staging:
+  stage: apply
+  script:
+    - terraform apply -auto-approve staging.tfplan
+  dependencies:
+    - plan:staging
+  environment:
+    name: staging
+  only:
+    - main
+  when: manual
+
+# Apply Production
+apply:production:
+  stage: apply
+  script:
+    - terraform apply -auto-approve production.tfplan
+  dependencies:
+    - plan:production
+  environment:
+    name: production
+  only:
+    - tags
+  when: manual
+
+# Export outputs to trigger K8s deployment
+export:outputs:
+  stage: outputs
+  image: alpine:3.19
+  before_script:
+    - apk add --no-cache curl jq
+  script:
+    - |
+      # Determine environment
+      if [[ "$CI_COMMIT_REF_NAME" == "develop" ]]; then
+        ENV="dev"
+      elif [[ "$CI_COMMIT_REF_NAME" == "main" ]]; then
+        ENV="staging"
+      elif [[ -n "$CI_COMMIT_TAG" ]]; then
+        ENV="production"
+      else
+        echo "Unknown environment"
+        exit 1
+      fi
+      
+      echo "Exporting outputs for $ENV environment..."
+      
+      # Get Terraform outputs
+      cd ${TF_ROOT}
+      terraform init -backend-config="bucket=${TF_STATE_BUCKET}" -backend-config="key=${TF_STATE_NAME}.tfstate" -backend-config="region=${AWS_DEFAULT_REGION}"
+      
+      EFS_ID=$(terraform output -raw efs_id)
+      EFS_AP_ID=$(terraform output -raw efs_access_point_id)
+      CLUSTER_NAME=$(terraform output -raw cluster_name)
+      EFS_ROLE_ARN=$(terraform output -raw efs_csi_driver_role_arn)
+      
+      # Create outputs file
+      cat > infrastructure-outputs.json <<EOF
+      {
+        "environment": "$ENV",
+        "efs_id": "$EFS_ID",
+        "efs_access_point_id": "$EFS_AP_ID",
+        "cluster_name": "$CLUSTER_NAME",
+        "efs_csi_driver_role_arn": "$EFS_ROLE_ARN",
+        "aws_region": "${AWS_DEFAULT_REGION}",
+        "deployed_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+        "git_commit": "${CI_COMMIT_SHA}",
+        "git_ref": "${CI_COMMIT_REF_NAME}"
+      }
+      EOF
+      
+      cat infrastructure-outputs.json
+      
+      # Trigger K8s deployment pipeline
+      echo "Triggering Kubernetes deployment pipeline..."
+      curl -X POST \
+        -F token=${K8S_PIPELINE_TRIGGER_TOKEN} \
+        -F ref=${ENV} \
+        -F "variables[ENVIRONMENT]=$ENV" \
+        -F "variables[EFS_ID]=$EFS_ID" \
+        -F "variables[EFS_ACCESS_POINT_ID]=$EFS_AP_ID" \
+        -F "variables[CLUSTER_NAME]=$CLUSTER_NAME" \
+        -F "variables[EFS_CSI_DRIVER_ROLE_ARN]=$EFS_ROLE_ARN" \
+        -F "variables[AWS_REGION]=${AWS_DEFAULT_REGION}" \
+        -F "variables[INFRA_COMMIT]=${CI_COMMIT_SHA}" \
+        "${K8S_PROJECT_URL}/trigger/pipeline"
+      
+      echo "✓ Triggered K8s deployment for $ENV"
+  artifacts:
+    paths:
+      - infrastructure-outputs.json
+    expire_in: 30 days
+  dependencies:
+    - apply:dev
+    - apply:staging
+    - apply:production
+  only:
+    - develop
+    - main
+    - tags
+  when: on_success
+
+# Destroy (manual only, for cleanup)
+destroy:
+  stage: apply
+  script:
+    - terraform destroy -auto-approve -var-file=environments/${ENVIRONMENT}.tfvars
+  when: manual
+  only:
+    - main

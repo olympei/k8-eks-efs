@@ -1,0 +1,229 @@
+stages:
+  - validate
+  - build
+  - deploy
+
+variables:
+  KUBECTL_VERSION: "1.28.0"
+  KUSTOMIZE_VERSION: "5.3.0"
+  # These will be passed from Terraform pipeline or set per environment
+  AWS_DEFAULT_REGION: "${AWS_REGION}"
+  CLUSTER_NAME: "${CLUSTER_NAME}"
+  ENVIRONMENT: "${ENVIRONMENT}"
+
+# Reusable template for AWS/kubectl setup
+.aws_kubectl_setup: &aws_kubectl_setup
+  - apk add --no-cache curl aws-cli jq gettext
+  - curl -LO "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+  - chmod +x kubectl && mv kubectl /usr/local/bin/
+  - curl -LO "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv${KUSTOMIZE_VERSION}/kustomize_v${KUSTOMIZE_VERSION}_linux_amd64.tar.gz"
+  - tar -xzf kustomize_v${KUSTOMIZE_VERSION}_linux_amd64.tar.gz
+  - chmod +x kustomize && mv kustomize /usr/local/bin/
+  - |
+    # Use variables from Terraform pipeline or environment-specific defaults
+    REGION=${AWS_REGION:-us-gov-west-1}
+    CLUSTER=${CLUSTER_NAME:-my-eks-cluster}
+    aws eks update-kubeconfig --region $REGION --name $CLUSTER
+
+# Update manifests with infrastructure values
+.update_manifests: &update_manifests
+  - |
+    echo "Updating manifests with infrastructure values..."
+    echo "EFS_ID: ${EFS_ID}"
+    echo "EFS_ACCESS_POINT_ID: ${EFS_ACCESS_POINT_ID}"
+    echo "EFS_CSI_DRIVER_ROLE_ARN: ${EFS_CSI_DRIVER_ROLE_ARN}"
+    
+    # Update StorageClass with EFS ID
+    export EFS_ID=${EFS_ID}
+    envsubst < k8s/base/storageclass.yaml.template > k8s/base/storageclass.yaml
+    
+    # Update Helm values with IAM role
+    export EFS_CSI_DRIVER_ROLE_ARN=${EFS_CSI_DRIVER_ROLE_ARN}
+    envsubst < helm-values.yaml.template > helm-values.yaml
+    
+    echo "✓ Manifests updated"
+
+# Validate Kustomize manifests
+validate:
+  stage: validate
+  image: alpine:3.19
+  before_script:
+    - apk add --no-cache curl gettext
+    - curl -LO "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv${KUSTOMIZE_VERSION}/kustomize_v${KUSTOMIZE_VERSION}_linux_amd64.tar.gz"
+    - tar -xzf kustomize_v${KUSTOMIZE_VERSION}_linux_amd64.tar.gz
+    - chmod +x kustomize && mv kustomize /usr/local/bin/
+  script:
+    - echo "Validating Kustomize overlays..."
+    # Create dummy values for validation
+    - export EFS_ID="fs-dummy"
+    - envsubst < k8s/base/storageclass.yaml.template > k8s/base/storageclass.yaml || true
+    - kustomize build k8s/overlays/dev > /dev/null
+    - kustomize build k8s/overlays/staging > /dev/null
+    - kustomize build k8s/overlays/production > /dev/null
+    - echo "✓ All Kustomize overlays are valid"
+  only:
+    - merge_requests
+    - dev
+    - staging
+    - production
+
+# Build and preview manifests
+build:dev:
+  stage: build
+  image: alpine:3.19
+  before_script:
+    - apk add --no-cache curl gettext
+    - curl -LO "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv${KUSTOMIZE_VERSION}/kustomize_v${KUSTOMIZE_VERSION}_linux_amd64.tar.gz"
+    - tar -xzf kustomize_v${KUSTOMIZE_VERSION}_linux_amd64.tar.gz
+    - chmod +x kustomize && mv kustomize /usr/local/bin/
+  script:
+    - echo "Building dev manifests..."
+    - *update_manifests
+    - kustomize build k8s/overlays/dev > dev-manifests.yaml
+    - echo "Preview of dev manifests:"
+    - head -50 dev-manifests.yaml
+  artifacts:
+    paths:
+      - dev-manifests.yaml
+      - k8s/base/storageclass.yaml
+      - helm-values.yaml
+    expire_in: 1 day
+  only:
+    - dev
+
+build:staging:
+  stage: build
+  image: alpine:3.19
+  before_script:
+    - apk add --no-cache curl gettext
+    - curl -LO "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv${KUSTOMIZE_VERSION}/kustomize_v${KUSTOMIZE_VERSION}_linux_amd64.tar.gz"
+    - tar -xzf kustomize_v${KUSTOMIZE_VERSION}_linux_amd64.tar.gz
+    - chmod +x kustomize && mv kustomize /usr/local/bin/
+  script:
+    - echo "Building staging manifests..."
+    - *update_manifests
+    - kustomize build k8s/overlays/staging > staging-manifests.yaml
+  artifacts:
+    paths:
+      - staging-manifests.yaml
+      - k8s/base/storageclass.yaml
+      - helm-values.yaml
+    expire_in: 1 day
+  only:
+    - staging
+
+build:production:
+  stage: build
+  image: alpine:3.19
+  before_script:
+    - apk add --no-cache curl gettext
+    - curl -LO "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv${KUSTOMIZE_VERSION}/kustomize_v${KUSTOMIZE_VERSION}_linux_amd64.tar.gz"
+    - tar -xzf kustomize_v${KUSTOMIZE_VERSION}_linux_amd64.tar.gz
+    - chmod +x kustomize && mv kustomize /usr/local/bin/
+  script:
+    - echo "Building production manifests..."
+    - *update_manifests
+    - kustomize build k8s/overlays/production > production-manifests.yaml
+  artifacts:
+    paths:
+      - production-manifests.yaml
+      - k8s/base/storageclass.yaml
+      - helm-values.yaml
+    expire_in: 7 days
+  only:
+    - production
+
+# Deploy to Dev
+deploy:dev:
+  stage: deploy
+  image: alpine:3.19
+  before_script: *aws_kubectl_setup
+  script:
+    - echo "Deploying to dev environment..."
+    - echo "Using EFS ID: ${EFS_ID}"
+    - *update_manifests
+    - kustomize build k8s/overlays/dev | kubectl apply -f -
+    - echo "Waiting for rollout..."
+    - kubectl rollout status deployment/efs-writer -n dev --timeout=5m || true
+    - echo "✓ Deployed to dev"
+    - kubectl get pods -n dev
+    - kubectl get pvc -n dev
+  dependencies:
+    - build:dev
+  environment:
+    name: dev
+    kubernetes:
+      namespace: dev
+  only:
+    - dev
+  when: manual
+
+# Deploy to Staging
+deploy:staging:
+  stage: deploy
+  image: alpine:3.19
+  before_script: *aws_kubectl_setup
+  script:
+    - echo "Deploying to staging environment..."
+    - echo "Using EFS ID: ${EFS_ID}"
+    - *update_manifests
+    - kustomize build k8s/overlays/staging | kubectl apply -f -
+    - echo "Waiting for rollout..."
+    - kubectl rollout status deployment/efs-writer -n staging --timeout=5m || true
+    - echo "✓ Deployed to staging"
+    - kubectl get pods -n staging
+    - kubectl get pvc -n staging
+  dependencies:
+    - build:staging
+  environment:
+    name: staging
+    kubernetes:
+      namespace: staging
+  only:
+    - staging
+  when: manual
+
+# Deploy to Production
+deploy:production:
+  stage: deploy
+  image: alpine:3.19
+  before_script: *aws_kubectl_setup
+  script:
+    - echo "Deploying to production environment..."
+    - echo "Using EFS ID: ${EFS_ID}"
+    - echo "Infrastructure commit: ${INFRA_COMMIT}"
+    - *update_manifests
+    - kustomize build k8s/overlays/production | kubectl apply -f -
+    - echo "Waiting for rollout..."
+    - kubectl rollout status deployment/efs-writer -n production --timeout=10m
+    - echo "✓ Deployed to production"
+    - kubectl get pods -n production
+    - kubectl get pvc -n production
+    - echo "Verifying EFS mounts..."
+    - kubectl exec -n production deployment/efs-writer -- df -h /shared
+  dependencies:
+    - build:production
+  environment:
+    name: production
+    kubernetes:
+      namespace: production
+  only:
+    - production
+  when: manual
+
+# Rollback production
+rollback:production:
+  stage: deploy
+  image: alpine:3.19
+  before_script: *aws_kubectl_setup
+  script:
+    - echo "Rolling back production deployment..."
+    - kubectl rollout undo deployment/efs-writer -n production
+    - kubectl rollout status deployment/efs-writer -n production --timeout=5m
+    - echo "✓ Rollback complete"
+  environment:
+    name: production
+    action: rollback
+  only:
+    - production
+  when: manual

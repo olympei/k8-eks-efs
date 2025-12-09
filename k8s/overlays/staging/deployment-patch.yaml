@@ -1,0 +1,29 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: efs-writer
+spec:
+  template:
+    spec:
+      containers:
+      - name: writer
+        env:
+        - name: ENVIRONMENT
+          value: "staging"
+        resources:
+          requests:
+            cpu: 75m
+            memory: 96Mi
+          limits:
+            cpu: 150m
+            memory: 192Mi
+        args:
+          - "-c"
+          - |
+            POD_NAME=$(hostname)
+            echo "Starting EFS writer pod: $POD_NAME in STAGING"
+            while true; do
+              echo "$(date) - [STAGING] Written by $POD_NAME" >> /shared/staging-app.log
+              tail -10 /shared/staging-app.log
+              sleep 20
+            done

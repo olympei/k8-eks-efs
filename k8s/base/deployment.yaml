@@ -1,0 +1,45 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: efs-writer
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: efs-writer
+  template:
+    metadata:
+      labels:
+        app: efs-writer
+    spec:
+      containers:
+      - name: writer
+        image: busybox:latest
+        command: ["/bin/sh"]
+        args:
+          - "-c"
+          - |
+            POD_NAME=$(hostname)
+            echo "Starting EFS writer pod: $POD_NAME"
+            while true; do
+              echo "$(date) - Written by $POD_NAME in ${ENVIRONMENT:-unknown}" >> /shared/app.log
+              tail -10 /shared/app.log
+              sleep 30
+            done
+        volumeMounts:
+        - name: shared-storage
+          mountPath: /shared
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: 100m
+            memory: 128Mi
+        env:
+        - name: ENVIRONMENT
+          value: "base"
+      volumes:
+      - name: shared-storage
+        persistentVolumeClaim:
+          claimName: efs-claim

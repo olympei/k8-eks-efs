@@ -1,0 +1,11 @@
+# Example Terraform Variables
+# Copy this file to terraform.tfvars and customize
+
+aws_region   = "us-gov-west-1"
+cluster_name = "my-eks-cluster"
+is_govcloud  = true
+
+# For commercial AWS regions, use:
+# aws_region   = "us-east-1"
+# cluster_name = "my-eks-cluster"
+# is_govcloud  = false

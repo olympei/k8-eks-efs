@@ -1,0 +1,51 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: efs-writer
+spec:
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      annotations:
+        prometheus.io/scrape: "true"
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              labelSelector:
+                matchExpressions:
+                - key: app
+                  operator: In
+                  values:
+                  - efs-writer
+              topologyKey: kubernetes.io/hostname
+      containers:
+      - name: writer
+        env:
+        - name: ENVIRONMENT
+          value: "production"
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: 200m
+            memory: 256Mi
+        args:
+          - "-c"
+          - |
+            POD_NAME=$(hostname)
+            echo "Starting EFS writer pod: $POD_NAME in PRODUCTION"
+            while true; do
+              echo "$(date) - [PROD] Written by $POD_NAME" >> /shared/production-app.log
+              # Keep only last 1000 lines
+              tail -1000 /shared/production-app.log > /shared/production-app.log.tmp
+              mv /shared/production-app.log.tmp /shared/production-app.log
+              sleep 30
+            done

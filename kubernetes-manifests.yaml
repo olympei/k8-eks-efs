@@ -1,0 +1,188 @@
+# StorageClass for EFS - Dynamic Provisioning
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: efs-sc
+provisioner: efs.csi.aws.com
+parameters:
+  provisioningMode: efs-ap
+  fileSystemId: ${EFS_ID}  # Replace with: terraform output -raw efs_id
+  directoryPerms: "700"
+  gidRangeStart: "1000"
+  gidRangeEnd: "2000"
+  basePath: "/dynamic_provisioning"
+mountOptions:
+  - tls
+  - iam  # Use IAM authentication (production best practice)
+---
+# StorageClass for EFS - Static Provisioning (using pre-created access point)
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: efs-sc-static
+provisioner: efs.csi.aws.com
+parameters:
+  provisioningMode: efs-ap
+  fileSystemId: ${EFS_ID}
+  directoryPerms: "755"
+mountOptions:
+  - tls
+---
+# PersistentVolume - Static (using existing access point)
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: efs-pv-static
+spec:
+  capacity:
+    storage: 5Gi
+  volumeMode: Filesystem
+  accessModes:
+    - ReadWriteMany
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: efs-sc-static
+  csi:
+    driver: efs.csi.aws.com
+    volumeHandle: ${EFS_ID}::${EFS_ACCESS_POINT_ID}  # Replace with terraform outputs
+---
+# PersistentVolumeClaim - Static
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: efs-claim-static
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: efs-sc-static
+  resources:
+    requests:
+      storage: 5Gi
+  volumeName: efs-pv-static
+---
+# PersistentVolumeClaim - Dynamic
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: efs-claim-dynamic
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: efs-sc
+  resources:
+    requests:
+      storage: 5Gi
+---
+# Test Pod - Static Mount
+apiVersion: v1
+kind: Pod
+metadata:
+  name: efs-app-static
+  labels:
+    app: efs-test
+spec:
+  containers:
+  - name: app
+    image: busybox:latest
+    command: ["/bin/sh"]
+    args: 
+      - "-c"
+      - |
+        echo "Testing EFS mount..."
+        echo "Writing to /data/static-test.txt"
+        while true; do 
+          echo "$(date): Static mount working" | tee -a /data/static-test.txt
+          sleep 10
+        done
+    volumeMounts:
+    - name: persistent-storage
+      mountPath: /data
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 200m
+        memory: 256Mi
+  volumes:
+  - name: persistent-storage
+    persistentVolumeClaim:
+      claimName: efs-claim-static
+---
+# Test Pod - Dynamic Mount
+apiVersion: v1
+kind: Pod
+metadata:
+  name: efs-app-dynamic
+  labels:
+    app: efs-test
+spec:
+  containers:
+  - name: app
+    image: busybox:latest
+    command: ["/bin/sh"]
+    args:
+      - "-c"
+      - |
+        echo "Testing EFS dynamic mount..."
+        echo "Writing to /data/dynamic-test.txt"
+        while true; do 
+          echo "$(date): Dynamic mount working" | tee -a /data/dynamic-test.txt
+          sleep 10
+        done
+    volumeMounts:
+    - name: persistent-storage
+      mountPath: /data
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 200m
+        memory: 256Mi
+  volumes:
+  - name: persistent-storage
+    persistentVolumeClaim:
+      claimName: efs-claim-dynamic
+---
+# Multi-Pod Test - Verify ReadWriteMany
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: efs-writer
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: efs-writer
+  template:
+    metadata:
+      labels:
+        app: efs-writer
+    spec:
+      containers:
+      - name: writer
+        image: busybox:latest
+        command: ["/bin/sh"]
+        args:
+          - "-c"
+          - |
+            POD_NAME=$(hostname)
+            while true; do
+              echo "$(date) - Written by $POD_NAME" >> /shared/multi-pod-test.txt
+              tail -5 /shared/multi-pod-test.txt
+              sleep 15
+            done
+        volumeMounts:
+        - name: shared-storage
+          mountPath: /shared
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: 100m
+            memory: 128Mi
+      volumes:
+      - name: shared-storage
+        persistentVolumeClaim:
+          claimName: efs-claim-dynamic

@@ -1,0 +1,76 @@
+# EFS CSI Driver Helm Values - Production Ready
+# Install with: helm upgrade --install aws-efs-csi-driver aws-efs-csi-driver/aws-efs-csi-driver -n kube-system -f helm-values.yaml
+
+controller:
+  serviceAccount:
+    create: true
+    name: efs-csi-controller-sa
+    annotations:
+      eks.amazonaws.com/role-arn: ${EFS_CSI_DRIVER_ROLE_ARN}
+
+  # Production: Multiple replicas for HA
+  replicaCount: 2
+
+  resources:
+    limits:
+      cpu: 100m
+      memory: 128Mi
+    requests:
+      cpu: 100m
+      memory: 128Mi
+
+  # Anti-affinity to spread across nodes
+  affinity:
+    podAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          labelSelector:
+            matchExpressions:
+            - key: app
+              operator: In
+              values:
+              - efs-csi-controller
+          topologyKey: kubernetes.io/hostname
+
+node:
+  serviceAccount:
+    create: true
+    name: efs-csi-node-sa
+
+  resources:
+    limits:
+      cpu: 100m
+      memory: 128Mi
+    requests:
+      cpu: 100m
+      memory: 128Mi
+
+  # Ensure efs-utils is available
+  tolerations:
+  - operator: Exists
+
+# Use images from public ECR (works in GovCloud)
+image:
+  repository: public.ecr.aws/eks/aws-efs-csi-driver
+  tag: v1.7.7
+
+sidecars:
+  livenessProbe:
+    image:
+      repository: public.ecr.aws/eks/livenessprobe
+      tag: v2.12.0
+  
+  node-driver-registrar:
+    image:
+      repository: public.ecr.aws/eks/csi-node-driver-registrar
+      tag: v2.10.0
+  
+  csiProvisioner:
+    image:
+      repository: public.ecr.aws/eks/csi-provisioner
+      tag: v4.0.0
+
+# Enable volume metrics
+volumeMetrics:
+  enabled: true

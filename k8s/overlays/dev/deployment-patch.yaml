@@ -1,0 +1,22 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: efs-writer
+spec:
+  template:
+    spec:
+      containers:
+      - name: writer
+        env:
+        - name: ENVIRONMENT
+          value: "dev"
+        args:
+          - "-c"
+          - |
+            POD_NAME=$(hostname)
+            echo "Starting EFS writer pod: $POD_NAME in DEV"
+            while true; do
+              echo "$(date) - [DEV] Written by $POD_NAME" >> /shared/dev-app.log
+              tail -5 /shared/dev-app.log
+              sleep 15
+            done
